@@ -1,0 +1,297 @@
+{% extends "base.html" %}
+{% block title %}유튜브 댓글 감성 분석{% endblock %}
+{% block bodyclass %}page-youtube{% endblock %}
+{% block content %}
+  <div class="wrap">
+    <nav class="nav-tabs">
+      <a class="tab" href="{{ url_for('index') }}">문장 입력</a>
+      <a class="tab active" href="{{ url_for('youtube') }}">유튜브 댓글</a>
+    </nav>
+    <h1>유튜브 댓글 감성 분석</h1>
+    <p class="sub">영상 URL을 넣으면 인기 댓글을 가져와 요약·대표 댓글·필터·추정 이유까지 보여 줍니다. (한국어 모델 + 단어 단서 조합)</p>
+
+    <div class="card">
+      <form id="yt-form" class="yt-form" action="#" method="post">
+        <label for="yt_url">유튜브 영상 URL</label>
+        <input type="url" id="yt_url" name="yt_url" required placeholder="https://www.youtube.com/watch?v=..." />
+        <div class="row" style="margin-top:0.75rem;">
+          <div>
+            <label for="limit">가져올 댓글 수 (최대 {{ max_comments }})</label>
+            <select id="limit" name="limit">
+              {% for n in [20, 50, 100, 200] %}
+              <option value="{{ n }}" {% if n == default_limit %}selected{% endif %}>{{ n }}개</option>
+              {% endfor %}
+            </select>
+          </div>
+          <div><button type="submit" id="yt-submit">댓글 분석</button></div>
+        </div>
+      </form>
+      <p id="yt-err" class="err" hidden></p>
+    </div>
+
+    <div id="yt-busy" class="yt-busy hidden" aria-live="polite" aria-busy="true">
+      <div class="yt-busy-card">
+        <p class="yt-busy-title">분석 중입니다…</p>
+        <ul class="yt-steps">
+          <li data-step="1" class="pending">① 유튜브에서 댓글 가져오기</li>
+          <li data-step="2" class="pending">② AI로 긍·부정 분석</li>
+          <li data-step="3" class="pending">③ 요약·대표 댓글·이유 정리</li>
+        </ul>
+        <div class="yt-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+          <div class="yt-bar-fill" id="yt-bar-fill"></div>
+        </div>
+      </div>
+    </div>
+
+    <div id="yt-results" class="yt-results hidden">
+      <div class="dash-grid">
+        <div class="dash-card">
+          <span class="dash-label">총 댓글</span>
+          <strong class="dash-num" id="d-total">0</strong>
+        </div>
+        <div class="dash-card pos">
+          <span class="dash-label">긍정</span>
+          <strong class="dash-num" id="d-pos">0%</strong>
+          <span class="dash-sub" id="d-pos-n"></span>
+        </div>
+        <div class="dash-card neg">
+          <span class="dash-label">부정</span>
+          <strong class="dash-num" id="d-neg">0%</strong>
+          <span class="dash-sub" id="d-neg-n"></span>
+        </div>
+        <div class="dash-card amb">
+          <span class="dash-label">애매(낮은 확신)</span>
+          <strong class="dash-num" id="d-amb">0%</strong>
+          <span class="dash-sub" id="d-amb-n"></span>
+        </div>
+      </div>
+
+      <div class="card yt-highlights">
+        <h2 class="section-title">대표 댓글</h2>
+        <p class="hint">모델 확신도가 높은 순으로 긍정·부정 각각 최대 5개입니다.</p>
+        <div class="hl-cols">
+          <div>
+            <h3 class="hl-h pos">긍정 TOP</h3>
+            <ul id="hl-pos" class="hl-list"></ul>
+          </div>
+          <div>
+            <h3 class="hl-h neg">부정 TOP</h3>
+            <ul id="hl-neg" class="hl-list"></ul>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2 class="section-title">전체 댓글</h2>
+        <div class="filter-row">
+          <span class="filter-label">필터</span>
+          <button type="button" class="filter-chip active" data-filter="all">전체</button>
+          <button type="button" class="filter-chip" data-filter="pos">긍정만</button>
+          <button type="button" class="filter-chip" data-filter="neg">부정만</button>
+          <button type="button" class="filter-chip" data-filter="sure">확실한 것만</button>
+        </div>
+        <p class="hint">「확실한 것만」은 모델 확신도 약 72% 이상인 댓글만 보여 줍니다.</p>
+        <div class="scroll">
+          <table class="yt">
+            <thead>
+              <tr>
+                <th>감성</th>
+                <th>신뢰도</th>
+                <th>추정 이유</th>
+                <th>댓글</th>
+                <th>작성자</th>
+              </tr>
+            </thead>
+            <tbody id="yt-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+      <p class="model">Transformers · {{ model_id }} · youtube-comment-downloader · 키워드 단서는 참고용입니다.</p>
+    </div>
+  </div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+(function () {
+  const API_URL = {{ url_for('api_youtube_analyze') | tojson }};
+  const form = document.getElementById('yt-form');
+  const errEl = document.getElementById('yt-err');
+  const busy = document.getElementById('yt-busy');
+  const barFill = document.getElementById('yt-bar-fill');
+  const results = document.getElementById('yt-results');
+  const tbody = document.getElementById('yt-tbody');
+  const hlPos = document.getElementById('hl-pos');
+  const hlNeg = document.getElementById('hl-neg');
+
+  function setErr(msg) {
+    if (!msg) {
+      errEl.hidden = true;
+      errEl.textContent = '';
+      return;
+    }
+    errEl.hidden = false;
+    errEl.textContent = msg;
+  }
+
+  function setStep(n, cls) {
+    document.querySelectorAll('.yt-steps li').forEach(function (li) {
+      var s = parseInt(li.getAttribute('data-step'), 10);
+      li.classList.remove('pending', 'active', 'done');
+      if (s < n) li.classList.add('done');
+      else if (s === n) li.classList.add(cls || 'active');
+      else li.classList.add('pending');
+    });
+  }
+
+  function runProgress(fakeTarget) {
+    var p = 0;
+    var bar = busy.querySelector('.yt-bar');
+    var id = setInterval(function () {
+      if (p < fakeTarget) p += Math.random() * 8 + 2;
+      if (p > fakeTarget) p = fakeTarget;
+      barFill.style.width = p + '%';
+      if (bar) bar.setAttribute('aria-valuenow', Math.round(p));
+    }, 120);
+    return function stop(final) {
+      clearInterval(id);
+      barFill.style.width = final + '%';
+      if (bar) bar.setAttribute('aria-valuenow', final);
+    };
+  }
+
+  function esc(s) {
+    return String(s)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;');
+  }
+
+  function fillHighlights(hl) {
+    hlPos.innerHTML = '';
+    hlNeg.innerHTML = '';
+    (hl.pos || []).forEach(function (r) {
+      var li = document.createElement('li');
+      li.innerHTML = '<span class="hl-score">' + Math.round(r.score * 100) + '%</span> ' +
+        '<span class="hl-text">' + esc(r.text) + '</span>' +
+        '<div class="hl-reason">' + esc(r.reason) + '</div>';
+      hlPos.appendChild(li);
+    });
+    (hl.neg || []).forEach(function (r) {
+      var li = document.createElement('li');
+      li.innerHTML = '<span class="hl-score">' + Math.round(r.score * 100) + '%</span> ' +
+        '<span class="hl-text">' + esc(r.text) + '</span>' +
+        '<div class="hl-reason">' + esc(r.reason) + '</div>';
+      hlNeg.appendChild(li);
+    });
+  }
+
+  function fillTable(rows) {
+    tbody.innerHTML = '';
+    rows.forEach(function (r) {
+      var tr = document.createElement('tr');
+      var isPos = r.sentiment === '긍정';
+      tr.dataset.sentiment = isPos ? 'pos' : 'neg';
+      tr.dataset.sure = r.score >= 0.72 ? '1' : '0';
+      tr.innerHTML =
+        '<td><span class="badge ' + (isPos ? 'pos' : 'neg') + '">' + esc(r.sentiment) + '</span></td>' +
+        '<td>' + Math.round(r.score * 100) + '%</td>' +
+        '<td class="reason-cell">' + esc(r.reason) + '</td>' +
+        '<td class="cmt">' + esc(r.text) + '</td>' +
+        '<td>' + esc(r.author || '') + '</td>';
+      tbody.appendChild(tr);
+    });
+  }
+
+  function applyFilter(mode) {
+    tbody.querySelectorAll('tr').forEach(function (tr) {
+      var show = true;
+      if (mode === 'pos') show = tr.dataset.sentiment === 'pos';
+      else if (mode === 'neg') show = tr.dataset.sentiment === 'neg';
+      else if (mode === 'sure') show = tr.dataset.sure === '1';
+      tr.style.display = show ? '' : 'none';
+    });
+  }
+
+  document.querySelectorAll('.filter-chip').forEach(function (btn) {
+    btn.addEventListener('click', function () {
+      document.querySelectorAll('.filter-chip').forEach(function (b) { b.classList.remove('active'); });
+      btn.classList.add('active');
+      applyFilter(btn.getAttribute('data-filter') || 'all');
+    });
+  });
+
+  form.addEventListener('submit', function (e) {
+    e.preventDefault();
+    setErr('');
+    results.classList.add('hidden');
+    busy.classList.remove('hidden');
+    setStep(1, 'active');
+    var stopBar = runProgress(35);
+    var submitBtn = document.getElementById('yt-submit');
+    submitBtn.disabled = true;
+
+    var url = document.getElementById('yt_url').value.trim();
+    var limit = parseInt(document.getElementById('limit').value, 10);
+
+    fetch(API_URL, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ yt_url: url, limit: limit })
+    })
+      .then(function (res) { return res.json().then(function (j) { return { ok: res.ok, j: j }; }); })
+      .then(function (pack) {
+        stopBar(55);
+        setStep(2, 'active');
+        return new Promise(function (resolve) {
+          setTimeout(function () { resolve(pack); }, 200);
+        });
+      })
+      .then(function (pack) {
+        if (!pack.ok) {
+          stopBar(0);
+          busy.classList.add('hidden');
+          setErr(pack.j.error || '요청 실패');
+          return;
+        }
+        stopBar(88);
+        setStep(3, 'active');
+        var j = pack.j;
+        var s = j.summary;
+        document.getElementById('d-total').textContent = s.total;
+        document.getElementById('d-pos').textContent = (s.pos_ratio * 100).toFixed(1) + '%';
+        document.getElementById('d-pos-n').textContent = s.pos + '개';
+        document.getElementById('d-neg').textContent = (s.neg_ratio * 100).toFixed(1) + '%';
+        document.getElementById('d-neg-n').textContent = s.neg + '개';
+        document.getElementById('d-amb').textContent = (s.uncertain_ratio * 100).toFixed(1) + '%';
+        document.getElementById('d-amb-n').textContent = s.uncertain + '개 (확신 62% 미만)';
+
+        fillHighlights(j.highlights || { pos: [], neg: [] });
+        fillTable(j.rows || []);
+        document.querySelectorAll('.filter-chip').forEach(function (b) { b.classList.remove('active'); });
+        document.querySelector('.filter-chip[data-filter="all"]').classList.add('active');
+        applyFilter('all');
+
+        stopBar(100);
+        document.querySelectorAll('.yt-steps li').forEach(function (li) {
+          li.classList.remove('pending', 'active');
+          li.classList.add('done');
+        });
+        setTimeout(function () {
+          busy.classList.add('hidden');
+          results.classList.remove('hidden');
+        }, 280);
+      })
+      .catch(function () {
+        stopBar(0);
+        busy.classList.add('hidden');
+        setErr('네트워크 오류 또는 서버 응답을 읽지 못했습니다.');
+      })
+      .finally(function () {
+        submitBtn.disabled = false;
+      });
+  });
+})();
+</script>
+{% endblock %}
